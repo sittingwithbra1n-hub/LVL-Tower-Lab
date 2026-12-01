@@ -1,164 +1,135 @@
-"""Small, deliberately strict SCAD text importer for a rod-based model.
-
-Supported SCAD record types from the bundled sample: (1) bar connectivity,
-(3) single rectangular S0 material/section, (4) compressed node positions,
-(5) complete DOF restraints by sequences, (6)-(7) self-weight metadata.
-Unknown conventions are reported, not silently interpreted.
+"""Import SCAD 21 TXT examples: rod type 5, S0 section, 1 or more material groups.
+Only the observed SCAD text conventions are implemented; unknown records raise errors.
 """
 from dataclasses import dataclass
 import re
 import numpy as np
-
-TF_TO_KN = 9.80665
+from geometry import geometric_info
 
 @dataclass
 class ScadModel:
-    coords: np.ndarray
-    bars: np.ndarray
-    fixed_dofs: np.ndarray
-    e_mpa: float
-    poisson: float
-    density_kg_m3: float
-    section_b_mm: float
-    section_h_mm: float
-    description: str
-    raw_element_count: int
+    coords:np.ndarray
+    bars:np.ndarray
+    groups:np.ndarray
+    fixed_dofs:np.ndarray
+    properties:dict
+    description:str
 
 
-def _section(source: str, ident: int) -> str:
-    m = re.search(r'\(' + str(ident) + r'/(.*?)\)', source, re.S)
-    if not m:
-        raise ValueError(f'В TXT отсутствует раздел ({ident}).')
+def _section(txt, ident):
+    m=re.search(r'\('+str(ident)+r'/(.*?)\)',txt,re.S)
+    if m is None:raise ValueError(f'В TXT не найден раздел ({ident}).')
     return m.group(1)
 
 
-def load_scad_txt(raw: bytes) -> ScadModel:
-    try:
-        source = raw.decode('cp1251')
-    except UnicodeError:
-        source = raw.decode('utf-8-sig')
-    unit_line = re.search(r'33;([^/]*)/', source)
-    if not unit_line or not re.search(r'\bм\s+1\s+см\s+100\s+Т\s+1\b', unit_line.group(1)):
-        raise ValueError('Примерный импортёр поддерживает только систему единиц: м, см, Т, как в образце.')
+def _range(pattern):
+    vals=[]
+    for part in str(pattern).split():
+        m=re.fullmatch(r'(\d+)-(\d+)',part)
+        if m:vals.extend(range(int(m[1]),int(m[2])+1))
+        elif part.isdigit():vals.append(int(part))
+        else:raise ValueError('Неподдерживаемая последовательность номеров: '+str(pattern))
+    return vals
 
-    items = []
-    for rec in _section(source, 1).split('/'):
-        vals = rec.strip().split()
-        if not vals:
-            continue
-        if len(vals) != 4:
-            raise ValueError(f'Неподдерживаемая запись КЭ: {rec.strip()}')
-        typ, prop, a, b = map(int, vals)
-        if typ != 5 or prop != 1:
-            raise ValueError('Сейчас поддерживаются только стержни КЭ 5 с единственной группой жёсткости №1.')
-        items.append((a-1, b-1))
-    bars = np.asarray(items, dtype=int)
 
-    coords = []
-    for token in _section(source, 4).split('/'):
-        token = token.strip()
-        if not token:
-            continue
-        if token.startswith('r '):
-            m = re.fullmatch(r'r\s+1\s+(\d+)\s*:\s*(.+)', token, re.S)
-            if not m:
-                raise ValueError(f'Неизвестный способ сжатия координат: {token[:50]}')
-            count = int(m.group(1))
-            endpoint = np.asarray([float(v) for v in m.group(2).split()], float)
-            if len(endpoint) != 3 or not coords:
-                raise ValueError('Ошибка последовательности сжатых координат.')
-            begin = coords[-1].copy()
-            for k in range(1, count+1):
-                coords.append(begin+(endpoint-begin)*(k/count))
+def load_scad_txt(raw:bytes):
+    try:src=raw.decode('utf-8-sig')
+    except UnicodeError:src=raw.decode('cp1251')
+    unit=re.search(r'33;([^/]*)/',src)
+    if unit is None or not re.search(r'м\s+1\s+см\s+100\s+Т\s+1',unit.group(1)):
+        raise ValueError('Импорт пока рассчитан на TXT SCAD с единицами м, см, тс.')
+    entries=[]
+    for piece in _section(src,1).split('/'):
+        item=piece.strip()
+        if not item:continue
+        if item.startswith('r '):
+            m=re.fullmatch(r'r\s+1\s+(\d+)\s*:\s*(-?\d+)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)',item,re.S)
+            if not m or not entries:raise ValueError('Неизвестный формат сжатых КЭ: '+item[:80])
+            count=int(m.group(1)); step=list(map(int,m.groups()[1:]))
+            if count>100_000:raise ValueError('Слишком много повторов КЭ.')
+            for i in range(count):entries.append(tuple(entries[-1][j]+step[j] for j in range(4)))
         else:
-            vals = [float(v) for v in token.split()]
-            if len(vals) not in (2,3):
-                raise ValueError(f'Ожидались две или три координаты, получено: {token[:50]}')
-            if len(vals) == 2:
-                vals.append(0.0)
-            coords.append(np.asarray(vals,float))
-    coords = np.asarray(coords, dtype=float)
-    if coords.shape[0] == 0 or bars.max() >= len(coords):
-        raise ValueError('Число узлов не согласуется с конечными элементами.')
-
-    sec3 = _section(source, 3)
-    m = re.search(r'\b1\s+S0\s+([\deE+.-]+)\s+([\deE+.-]+)\s+([\deE+.-]+)\s+NU\s+([\deE+.-]+)\s+RO\s+([\deE+.-]+)', sec3)
-    if not m:
-        raise ValueError('Пока поддерживается описание сечения S0 + NU + RO.')
-    e_tf_m2, b_cm, h_cm, nu, ro = map(float, m.groups())
-    # E in tonne-force/m² -> MPa; RO is assumed t/m³ as in this sample.
-    e_mpa = e_tf_m2 * TF_TO_KN / 1000
-    density = ro * 1000
-
-    fixed = []
-    sec5 = _section(source, 5)
-    for line in sec5.split('/'):
-        line = line.strip()
-        if not line:
-            continue
-        m = re.fullmatch(r'(\d+)\s*-\s*(\d+)\s*:\s*(\d+)\s+r\s+(\d+)\s+(\d+)', line)
-        if not m:
-            raise ValueError('Неподдерживаемая запись закреплений: '+line)
-        lo, hi, start, end, stride = map(int, m.groups())
-        if not(1 <= lo <= hi <= 6) or stride < 1:
-            raise ValueError('Некорректные закрепления.')
-        for nd in range(start, end + 1, stride):
-            if not 1 <= nd <= len(coords):
-                raise ValueError('Закрепление ссылается на неизвестный узел.')
-            fixed.extend(6*(nd-1)+(dof-1) for dof in range(lo, hi+1))
-    fixed = np.unique(np.asarray(fixed,dtype=int))
-
-    sec6 = _section(source, 6)
-    sec7 = _section(source, 7)
-    if 'собственный вес' not in sec6.lower() or not re.search(r'96\s+3\s+Load=1', sec7):
-        raise ValueError('Загружение отличается от проверенного образца: требуется отдельная расшифровка.')
-    covered = re.search(r'1:1-(\d+)', sec7)
-    if covered is None or int(covered.group(1)) != len(bars):
-        raise ValueError('Собственный вес назначен не всем элементам либо формат загружения иной.')
-
-    return ScadModel(coords=coords,bars=bars,fixed_dofs=fixed,e_mpa=e_mpa,
-                     poisson=nu,density_kg_m3=density,section_b_mm=b_cm*10,
-                     section_h_mm=h_cm*10,description='Файл SCAD TXT — исходная сетка и закрепления',
-                     raw_element_count=len(bars))
-
-
-def geometric_summary(model: ScadModel):
-    coords = model.coords
-    z = coords[:,2]
-    zlo,zhi = float(z.min()),float(z.max())
-    minmask = np.isclose(z,zlo,atol=1e-5)
-    maxmask = np.isclose(z,zhi,atol=1e-5)
-    rb = float(np.mean(np.linalg.norm(coords[minmask,:2],axis=1)))
-    rt = float(np.mean(np.linalg.norm(coords[maxmask,:2],axis=1)))
-    fixed_nodes = np.unique(model.fixed_dofs//6)
-    return {'h':zhi-zlo,'r_zmin':rb,'r_zmax':rt,
-            'base_nodes':np.flatnonzero(minmask),'top_nodes':np.flatnonzero(maxmask),
-            'fixed_nodes':fixed_nodes,'fixed_low':int(np.isin(fixed_nodes,np.flatnonzero(minmask)).sum()),
-            'fixed_high':int(np.isin(fixed_nodes,np.flatnonzero(maxmask)).sum())}
+            vals=list(map(int,item.split()))
+            if len(vals)!=4 or vals[0]!=5:raise ValueError('Поддерживаются только КЭ 5: '+item[:60])
+            entries.append(tuple(vals))
+    if not entries:raise ValueError('Нет стержневых элементов.')
+    raw_e=np.asarray(entries,dtype=int)
+    bars=raw_e[:,2:]-1;groups=raw_e[:,1].copy()
+    coords=[]
+    for piece in _section(src,4).split('/'):
+        token=piece.strip()
+        if not token:continue
+        if token.startswith('r '):
+            m=re.fullmatch(r'r\s+1\s+(\d+)\s*:\s*(.+)',token,re.S)
+            if not m or not coords:raise ValueError('Неизвестный формат координат: '+token[:60])
+            count=int(m[1]); xyz=np.array(list(map(float,m[2].split())),float)
+            if xyz.size!=3 or count>100_000:raise ValueError('Недопустимый сжатый список координат.')
+            begin=coords[-1].copy()
+            for k in range(1,count+1):coords.append(begin+(xyz-begin)*k/count)
+        else:
+            vals=list(map(float,token.split()))
+            if len(vals) not in (1,2,3):raise ValueError('Некорректная запись узла: '+token[:60])
+            coords.append(np.asarray(vals+[0.]*(3-len(vals)),float))
+    xyz=np.asarray(coords,float)
+    if xyz.ndim!=2 or xyz.shape[1]!=3 or bars.min()<0 or bars.max()>=len(xyz):
+        raise ValueError('Ошибка в нумерации узлов и КЭ.')
+    props={}
+    for line in _section(src,3).split('/'):
+        line=line.strip()
+        if not line:continue
+        m=re.match(r'(\d+)\s+S0\s+([\deE+.-]+)\s+([\deE+.-]+)\s+([\deE+.-]+)\s+NU\s+([\deE+.-]+)\s+RO\s+([\deE+.-]+)',line,re.S)
+        if not m:raise ValueError('Неподдерживаемая группа жёсткости S0: '+line[:80])
+        grp=int(m[1]);e,b,h,nu,rho=map(float,m.groups()[1:])
+        name_match=re.search(r'Name\s+"([^\"]+)"',line)
+        props[grp]=dict(e_mpa=e*9.80665/1000,b_mm=b*10,h_mm=h*10,nu=nu,
+                        density_kg_m3=rho*1000,name=name_match[1].strip() if name_match else f'Группа {grp}')
+    if set(groups)-set(props):raise ValueError('Есть КЭ без описания группы жёсткости.')
+    fixed=[]
+    for line in _section(src,5).split('/'):
+        line=line.strip()
+        if not line:continue
+        m=re.fullmatch(r'(\d+)\s*-\s*(\d+)\s*:\s*(.+)',line,re.S)
+        if not m:raise ValueError('Неизвестное закрепление: '+line)
+        first,last=int(m[1]),int(m[2]); rhs=m[3].strip()
+        mrep=re.fullmatch(r'(\d+)\s+r\s+(\d+)\s+(\d+)',rhs)
+        if mrep:
+            start,end,step=map(int,mrep.groups());nodes=list(range(start,end+1,step))
+        else:nodes=_range(rhs)
+        if not 1<=first<=last<=6 or min(nodes)<1 or max(nodes)>len(xyz):raise ValueError('Недопустимые связи.')
+        for nd in nodes:
+            for d in range(first,last+1):fixed.append(6*(nd-1)+d-1)
+    if not fixed:raise ValueError('Связи отсутствуют.')
+    # The observed SCAD source contains one self-weight load, but different
+    # description labels and an extra group prefix in range specifications.
+    sec6=_section(src,6);sec7=_section(src,7)
+    if not re.search(r'96\s+3\s+Load=1',sec7):
+        raise ValueError('Нет распознанного загружения от собственного веса.')
+    if not re.search(r'1-\s*'+str(len(bars))+r'\b',sec7):
+        raise ValueError('Самовес не подтверждён на всех элементах: проверьте загружение в SCAD.')
+    return ScadModel(xyz,bars,groups,np.unique(np.asarray(fixed,int)),props,description='SCAD TXT, группы жёсткости сохранены')
 
 
-def wide_base_model(model: ScadModel):
-    """Create an explicit *modified* model with the wider ring at Z=0.
+def summary(model):
+    info=geometric_info(model.coords)
+    fixed_nodes=np.unique(model.fixed_dofs//6)
+    info.update(nodes=len(model.coords),elements=len(model.bars),
+                groups={int(k):int(np.count_nonzero(model.groups==k)) for k in np.unique(model.groups)},
+                fixed_nodes=len(fixed_nodes),
+                fixed_bottom=int(np.isin(fixed_nodes,info['base_nodes']).sum()))
+    return info
 
-    Keeps SCAD element connectivity, section and node numbering, but
-    reorients vertical coordinates when necessary and replaces the support
-    set with six fixed DOFs at all nodes of the wide, bottom end ring.
-    This is NOT the original TXT scheme, and must not be compared with its
-    original SCAD numerical results without making the same changes there.
+
+def wide_base_model(model):
+    """Use SCAD geometry and original supports if already wide at bottom.
+    Otherwise reverse Z and move all six constraints to the wide contour (explicit modification).
     """
-    coords = model.coords.copy()
-    zlo, zhi = float(coords[:,2].min()), float(coords[:,2].max())
-    end_lo=np.isclose(coords[:,2],zlo,atol=1e-5)
-    end_hi=np.isclose(coords[:,2],zhi,atol=1e-5)
-    rlo=float(np.mean(np.linalg.norm(coords[end_lo,:2],axis=1)))
-    rhi=float(np.mean(np.linalg.norm(coords[end_hi,:2],axis=1)))
-    if rlo >= rhi:
-        coords[:,2] -= zlo
-        bottom_nodes=np.flatnonzero(end_lo)
-        flipped=False
+    coords=model.coords.copy();info=geometric_info(coords)
+    flipped=info['base_radius']<info['top_radius']
+    if flipped:
+        lo,hi=float(coords[:,2].min()),float(coords[:,2].max())
+        coords[:,2]=lo+hi-coords[:,2]
+        low=np.flatnonzero(np.isclose(coords[:,2],coords[:,2].min(),atol=1e-5))
+        fixed=np.concatenate([np.arange(i*6,i*6+6) for i in low]).astype(int)
     else:
-        coords[:,2] = zhi - coords[:,2]
-        bottom_nodes=np.flatnonzero(end_hi)
-        flipped=True
-    fixed=np.concatenate([np.arange(6*i,6*i+6) for i in bottom_nodes]).astype(int)
-    return coords, model.bars.copy(), fixed, flipped
+        coords[:,2]-=coords[:,2].min();fixed=model.fixed_dofs.copy()
+    return coords,model.bars.copy(),fixed,flipped
